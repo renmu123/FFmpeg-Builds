@@ -3,8 +3,24 @@ name: Build FFmpeg
 on:
   workflow_dispatch:
     inputs:
+      win64:
+        description: Windows x64
+        type: boolean
+        default: true
+      winarm64:
+        description: Windows ARM64
+        type: boolean
+        default: false
+      linux64:
+        description: Linux x64
+        type: boolean
+        default: false
+      linuxarm64:
+        description: Linux ARM64
+        type: boolean
+        default: false
       doRelease:
-        description: Publish the verified ZIP as a GitHub Release
+        description: Publish all verified packages as a GitHub Release
         type: boolean
         default: false
 
@@ -12,49 +28,103 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build Windows x64 with patched libass
+  plan:
+    name: Select platforms
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        shell: python
+        run: |
+          import json, os
+          inputs = json.loads(os.environ["INPUTS"])
+          runners = {
+              "win64": "windows-latest",
+              "winarm64": "windows-11-arm",
+              "linux64": "ubuntu-latest",
+              "linuxarm64": "ubuntu-24.04-arm",
+          }
+          selected = [{"target": key, "runner": runner}
+                      for key, runner in runners.items() if inputs.get(key) in (True, "true")]
+          if not selected:
+              raise SystemExit("Select at least one platform in Run workflow.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("matrix=" + json.dumps({"include": selected}), file=output)
+
+  build:
+    name: Build ${{ matrix.target }} with patched libass
+    needs: plan
+    # All four upstream toolchain images run on Linux x64, including ARM cross builds.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Build the dependency image
         run: |
-          source util/vars.sh win64 gpl 9.1-danmaku
-          docker build -f images/danmaku/Dockerfile -t "$IMAGE" .
+          source util/vars.sh "$BUILD_TARGET" gpl 9.1-danmaku
+          docker build -f images/danmaku/Dockerfile --build-arg FFMPEG_TARGET="$TARGET" -t "$IMAGE" .
       - name: Build FFmpeg
         run: |
-          ./build.sh win64 gpl 9.1-danmaku
+          ./build.sh "$BUILD_TARGET" gpl 9.1-danmaku
           cd artifacts
-          sha256sum *.zip > checksums.sha256
+          package=$(cat "$BUILD_TARGET-gpl-9.1-danmaku.txt")
+          sha256sum "$package" > "$package.sha256"
       - uses: actions/upload-artifact@v7
         with:
-          name: ffmpeg-win64-gpl-9.1-danmaku
+          name: ffmpeg-${{ matrix.target }}-gpl-9.1-danmaku
           if-no-files-found: error
           compression-level: 0
           path: |
             artifacts/*.zip
-            artifacts/checksums.sha256
+            artifacts/*.tar.xz
+            artifacts/*.sha256
 
   test:
-    name: Check emoji color, CPU blending and timestamps
-    runs-on: windows-latest
-    needs: build
+    name: Test ${{ matrix.target }} on ${{ matrix.runner }}
+    needs: [plan, build]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: ffmpeg-win64-gpl-9.1-danmaku
+          name: ffmpeg-${{ matrix.target }}-gpl-9.1-danmaku
           path: artifacts
-      - name: Test the packaged Windows executable
-        shell: pwsh
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - run: python -m pip install fonttools
+      - name: Verify and test the packaged executable
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        shell: python
         run: |
-          Expand-Archive -Path artifacts/*.zip -DestinationPath unpacked
-          $ffmpeg = Get-ChildItem unpacked -Recurse -Filter ffmpeg.exe
-          python util/test_danmaku.py $ffmpeg.FullName
+          import hashlib, os, pathlib, shutil, subprocess, sys
+          target = os.environ["BUILD_TARGET"]
+          root = pathlib.Path("artifacts")
+          checksum, = root.glob("*.sha256")
+          digest, name = checksum.read_text().split()
+          archive = root / name
+          with archive.open("rb") as stream:
+              if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                  raise SystemExit(f"Checksum mismatch for {name}")
+          shutil.unpack_archive(archive, "unpacked")
+          binary = "ffmpeg.exe" if target.startswith("win") else "ffmpeg"
+          exe, = pathlib.Path("unpacked").glob(f"*/bin/{binary}")
+          subprocess.check_call([sys.executable, "util/test_danmaku.py", exe, "--target", target])
 
   release:
     name: Publish GitHub Release
@@ -66,13 +136,16 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: ffmpeg-win64-gpl-9.1-danmaku
-      - name: Publish the tested archive
+          pattern: ffmpeg-*-gpl-9.1-danmaku
+          merge-multiple: true
+      - name: Publish the tested archives
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
+          cat ffmpeg-*.sha256 > checksums.sha256
           sha256sum --check checksums.sha256
           gh release create "danmaku-9.1-${GITHUB_RUN_ID}" --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "FFmpeg 9.1 Danmaku · Windows x64 #${GITHUB_RUN_NUMBER}" \
-            --notes "Windows x64 GPL · AVX2, CUDA NV12 and COLR v0 emoji." \
-            *.zip checksums.sha256
+            --target "$GITHUB_SHA" --title "FFmpeg 9.1 Danmaku #${GITHUB_RUN_NUMBER}" \
+            --notes "GPL · COLR v0 emoji on all targets, AVX2 and ASS CUDA NV12 on x64." \
+            *.zip *.tar.xz checksums.sha256
