@@ -15,7 +15,13 @@ ffbuild_enabled() {
     return 0
 }
 
+ffbuild_dockerstage() {
+    to_df "RUN --mount=src=${SELF},dst=/stage.sh --mount=src=${SELFCACHE},dst=/cache.tar.xz --mount=src=patches/libass,dst=/patches run_stage /stage.sh"
+}
+
 ffbuild_dockerbuild() {
+    git apply /patches/libass-colr-emoji.patch
+
     mkdir build && cd build
 
     local myconf=(

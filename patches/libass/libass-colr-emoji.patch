@@ -1,0 +1,165 @@
+diff --git a/libass/ass_render.c b/libass/ass_render.c
+index ff51510..d27cba4 100644
+--- a/libass/ass_render.c
++++ b/libass/ass_render.c
+@@ -35,6 +35,10 @@
+ #include "ass_priv.h"
+ #include "ass_shaper.h"
+
++#if HB_VERSION_ATLEAST(2, 1, 0)
++#include <hb-ot.h>
++#endif
++
+ #define MAX_GLYPHS_INITIAL 1024
+ #define MAX_LINES_INITIAL 64
+ #define MAX_BITMAPS_INITIAL 16
+@@ -74,6 +78,7 @@ static void text_info_done(TextInfo* text_info)
+     free(text_info->breaks);
+     free(text_info->lines);
+     free(text_info->combined_bitmaps);
++    free(text_info->color_layers);
+ }
+
+ static bool render_context_init(RenderContext *state, ASS_Renderer *priv)
+@@ -108,6 +113,9 @@ ASS_Renderer *ass_renderer_init(ASS_Library *library)
+
+     ass_msg(library, MSGL_INFO, "libass API version: 0x%X", LIBASS_VERSION);
+     ass_msg(library, MSGL_INFO, "libass source: %s", CONFIG_SOURCEVERSION);
++#if HB_VERSION_ATLEAST(2, 1, 0)
++    ass_msg(library, MSGL_V, "Color glyphs: OpenType COLR v0 / CPAL");
++#endif
+
+     error = FT_Init_FreeType(&ft);
+     if (error) {
+@@ -2443,6 +2451,75 @@ static double restore_blur(int qblur)
+     return sigma * sigma;
+ }
+
++// Expand COLR v0 records after layout. Keep the original glyph's advance,
++// origin and transform, and let the outline/bitmap caches handle each layer.
++// Return zero on any failure so the original glyph is still available.
++static unsigned get_color_layers(RenderContext *state, const GlyphInfo *base)
++{
++#if HB_VERSION_ATLEAST(2, 1, 0)
++    if (!base->outline || base->drawing_text.str || !base->glyph_index ||
++        base->effect_type != EF_NONE || base->border_style == 3 ||
++        (base->flags & (DECO_UNDERLINE | DECO_STRIKETHROUGH)))
++        return 0;
++
++    hb_face_t *face = hb_font_get_face(base->font->hb_fonts[base->face_index]);
++    if (!hb_ot_color_has_layers(face))
++        return 0;
++
++    // Bound the amount of work a single glyph can request. Never draw a
++    // truncated layer list. This also works with v1 fonts offering v0 data.
++    hb_ot_color_layer_t records[256];
++    unsigned count = sizeof(records) / sizeof(records[0]);
++    unsigned total = hb_ot_color_glyph_get_layers(face, base->glyph_index, 0,
++                                                  &count, records);
++    if (!count || total != count)
++        return 0;
++
++    TextInfo *text = &state->text_info;
++    if (text->max_color_layers < count) {
++        if (!ASS_REALLOC_ARRAY(text->color_layers, count))
++            return 0;
++        text->max_color_layers = count;
++    }
++
++    for (unsigned i = 0; i < count; i++) {
++        GlyphInfo *layer = &text->color_layers[i];
++        *layer = *base;
++        layer->next = NULL;
++        layer->glyph_index = records[i].glyph;
++        layer->outline = NULL;
++        layer->bm = layer->bm_o = NULL;
++        // Outlining every component would draw seams inside the artwork.
++        layer->border_x = layer->border_y = 0;
++        layer->shadow_x = layer->shadow_y = 0;
++        get_outline_glyph(state, layer);
++        if (!layer->outline)
++            return 0;
++
++        // The special palette index 0xffff uses the ASS foreground.
++        unsigned index = records[i].color_index;
++        if (index == 0xffff)
++            continue;
++        unsigned n = 1;
++        hb_color_t color = 0;
++        unsigned entries = hb_ot_color_palette_get_colors(face, 0, index,
++                                                          &n, &color);
++        if (index >= entries || n != 1)
++            return 0;
++
++        // CPAL stores opacity. ASS uses inverse alpha in the low byte.
++        unsigned opacity = (255 - _a(base->c[0])) * hb_color_get_alpha(color);
++        layer->c[0] = ((uint32_t) hb_color_get_red(color)   << 24) |
++                      ((uint32_t) hb_color_get_green(color) << 16) |
++                      ((uint32_t) hb_color_get_blue(color)  <<  8) |
++                      (255 - (opacity + 127) / 255);
++    }
++    return count;
++#else
++    return 0;
++#endif
++}
++
+ // Convert glyphs to bitmaps, combine them, apply blur, generate shadows.
+ static void render_and_combine_glyphs(RenderContext *state,
+                                       double device_x, double device_y)
+@@ -2462,7 +2539,19 @@ static void render_and_combine_glyphs(RenderContext *state,
+         if (info->skip)
+             continue;
+
+-        for (; info; info = info->next) {
++        GlyphInfo *next = info;
++        unsigned layer = 0, n_layers = 0;
++        while (next || layer < n_layers) {
++            if (layer == n_layers) {
++                info = next;
++                next = info->next;
++                n_layers = get_color_layers(state, info);
++                layer = 0;
++            }
++            if (n_layers) {
++                info = &text_info->color_layers[layer++];
++                new_run = true;
++            }
+             int flags = 0;
+             if (info->border_style == 3)
+                 flags |= FILTER_BORDER_STYLE_3;
+@@ -2528,14 +2617,17 @@ static void render_and_combine_glyphs(RenderContext *state,
+                 current_info->image = NULL;
+
+                 current_info->bitmap_count = current_info->max_bitmap_count = 0;
+-                current_info->bitmaps = malloc(MAX_SUB_BITMAPS_INITIAL * sizeof(BitmapRef));
++                unsigned capacity = n_layers ? 1 : MAX_SUB_BITMAPS_INITIAL;
++                current_info->bitmaps = malloc(capacity * sizeof(BitmapRef));
+                 if (!current_info->bitmaps)
+                     continue;
+
+-                current_info->max_bitmap_count = MAX_SUB_BITMAPS_INITIAL;
++                current_info->max_bitmap_count = capacity;
+
+                 nb_bitmaps++;
+-                new_run = false;
++                // Each paint layer must be composited independently. Restore
++                // the regular style even if the next glyph is in this cluster.
++                new_run = n_layers != 0;
+             }
+             assert(current_info);
+
+diff --git a/libass/ass_render.h b/libass/ass_render.h
+index e1eb7d2..bc12f18 100644
+--- a/libass/ass_render.h
++++ b/libass/ass_render.h
+@@ -193,6 +193,9 @@ typedef struct {
+     int n_lines;
+     CombinedBitmapInfo *combined_bitmaps;
+     unsigned n_bitmaps;
++    // Scratch space for one COLR glyph, independent of the shaping clusters.
++    GlyphInfo *color_layers;
++    unsigned max_color_layers;
+     double height;
+     int border_top;
+     int border_bottom;
