@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-# Odd number of frames, partial CUDA tiles and a moving, explicitly positioned glyph.
+# Partial CUDA tiles and a moving, explicitly positioned glyph.
 SOURCE = "color=gray:size=354x202:rate=20:duration=0.55,format=yuv420p"
 TIMING = "settb=1/1000,setpts=PTS+17+floor(N/3)"
 PTS = [17 + i * 50 + i // 3 for i in range(11)]
@@ -31,15 +31,13 @@ def check(exe, folder, cuda):
             [exe, "-nostdin", "-hide_banner", "-v", "error", *args], cwd=folder, timeout=60
         )
 
-    help_text = run("-h", "filter=ass")
-    for option in (b"workers", b"cuda"):
-        if option not in help_text.split():
-            raise RuntimeError(f"Missing ass filter option {option.decode()}")
+    if b"cuda" not in run("-h", "filter=ass").split():
+        raise RuntimeError("Missing ass filter option cuda")
     if b"av1_nvenc" not in run("-encoders").split():
         raise RuntimeError("Missing av1_nvenc encoder")
 
     Path(folder, "test.ass").write_text(ASS, encoding="utf-8-sig")
-    common = ["-filter_threads", "4", "-f", "lavfi", "-i", SOURCE]
+    common = ["-f", "lavfi", "-i", SOURCE]
     output = ["-c:v", "rawvideo", "-threads:v", "1", "-fps_mode", "passthrough",
               "-enc_time_base:v", "1:1000"]
 
@@ -63,16 +61,14 @@ def check(exe, folder, cuda):
             raise RuntimeError(f"{chain} produced unexpected timestamps {pts}")
         return rows
 
-    reference = hashes("ass=test.ass:workers=1", "-cpuflags", "-avx2")
-    for workers in (1, 2, 4):
-        chain = f"ass=test.ass:workers={workers}"
-        if hashes(chain) != reference:
-            raise RuntimeError(f"CPU output differs at workers={workers}")
-        if cuda:
-            gpu = f"format=nv12,hwupload_cuda,{chain}:cuda=1,hwdownload,format=nv12,format=yuv420p"
-            if hashes(gpu) != reference:
-                raise RuntimeError(f"CUDA output differs at workers={workers}")
-    print("PASS: COLR, AV1 NVENC registration, ASS workers, CPU parity and timestamps"
+    reference = hashes("ass=test.ass", "-cpuflags", "-avx2")
+    if hashes("ass=test.ass") != reference:
+        raise RuntimeError("CPU output differs with AVX2 disabled")
+    if cuda:
+        gpu = "format=nv12,hwupload_cuda,ass=test.ass:cuda=1,hwdownload,format=nv12,format=yuv420p"
+        if hashes(gpu) != reference:
+            raise RuntimeError("CUDA output differs from CPU output")
+    print("PASS: COLR, AV1 NVENC registration, CPU parity and timestamps"
           + (", CUDA NV12 parity" if cuda else ""))
 
 

@@ -1,32 +1,20 @@
 diff --git a/doc/filters.texi b/doc/filters.texi
-index f76d69e..158d78e 100644
+index f76d69e..a968e68 100644
 --- a/doc/filters.texi
 +++ b/doc/filters.texi
-@@ -8655,6 +8655,27 @@ and Thai. Requires libass to be built with HarfBuzz.
+@@ -8655,6 +8655,15 @@ and Thai. Requires libass to be built with HarfBuzz.
  @end table
 
  The default is @code{auto}.
-+
-+@item workers
-+Use independent libass renderers on consecutive frames, in batches of up to
-+this many frames. The default is 1. The range is 1 to 16, limited by the
-+filter graph thread count. Each worker uses its own track, renderer, and
-+caches. Frames are emitted in input order with their original timestamps.
-+The final partial batch is flushed at end of stream. Additional latency is
-+up to one batch minus one frame of input.
-+
-+This option is intended for explicitly positioned events. Automatic collision
-+handling can depend on rendering history. Use 1 for scripts that need
-+sequential rendering history. Example: @code{ass=comments.ass:workers=4}.
 +
 +@item cuda
 +Composite on the GPU using the CUDA driver. Disabled by default. Available
 +in x86-64 builds with CUDA and ffnvcodec support. Requires CUDA hardware
 +frames backed by 8-bit NV12 with even width and height, a device with
 +compute capability 7.5 or newer and a driver capable of loading PTX 8.3.
-+Libass still runs on the CPU. Each renderer builds a list of masks for
++Libass still runs on the CPU. The filter builds a list of masks for
 +each tile in libass order. The kernel writes a separate NV12 output frame.
-+Example: @code{ass=comments.ass:cuda=1:workers=2}.
++Example: @code{ass=comments.ass:cuda=1}.
  @end table
 
  @subsection Commands
@@ -91,10 +79,10 @@ index 0000000..7849e89
 +}
 diff --git a/libavfilter/ass_cuda.h b/libavfilter/ass_cuda.h
 new file mode 100644
-index 0000000..6688c1a
+index 0000000..8304b91
 --- /dev/null
 +++ b/libavfilter/ass_cuda.h
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,239 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later
 + * CUDA NV12 backend for vf_subtitles.c. Only the filter thread uses CUDA.
 + */
@@ -187,8 +175,7 @@ index 0000000..6688c1a
 +    pop = ASS_CU(cuCtxPopCurrent(&dummy));
 +    if (ret < 0 || pop < 0)
 +        return ret < 0 ? ret : pop;
-+    av_log(ctx, AV_LOG_INFO, "ASS CUDA NV12 %dx%d, %d renderer(s)\n",
-+           in->w, in->h, s->workers);
++    av_log(ctx, AV_LOG_INFO, "ASS CUDA NV12 %dx%d\n", in->w, in->h);
 +    return 0;
 +}
 +
@@ -256,42 +243,38 @@ index 0000000..6688c1a
 +    return 0;
 +}
 +
-+static int cuda_batch(AVFilterContext *ctx)
++static int composite_cuda(AVFilterContext *ctx, AVFrame *src, const ASS_Image *images)
 +{
 +    AssContext *s = ctx->priv;
 +    AssCuda *g = s->gpu;
 +    CudaFunctions *cu = g->hw->internal->cuda_dl;
 +    CUstream stream = g->hw->stream;
 +    CUcontext dummy;
-+    AVBufferRef *pool = ff_filter_link(ctx->outputs[0])->hw_frames_ctx;
-+    AVFrame *dst[MAX_ASS_WORKERS] = { NULL };
-+    size_t need = 0;
++    AVFilterLink *out = ctx->outputs[0];
++    AVFrame *dst = NULL;
 +    int ret, sync, pop;
 +
-+    for (int i = 0; i < s->pending; i++) {
-+        AssContext *w = i ? &s->extra[i - 1] : s;
-+        if (w->pack_result < 0) {
-+            ret = w->pack_result;
-+            goto done;
-+        }
-+        need = FFMAX(need, w->length);
-+        dst[i] = av_frame_alloc();
-+        if (!dst[i]) {
-+            ret = AVERROR(ENOMEM);
-+            goto done;
-+        }
-+        ret = av_hwframe_get_buffer(pool, dst[i], 0);
-+        if (ret < 0)
-+            goto done;
-+        ret = av_frame_copy_props(dst[i], s->batch[i]);
-+        if (ret < 0)
-+            goto done;
++    ret = pack_ass(s, src, images);
++    if (ret < 0)
++        goto done;
++
++    dst = av_frame_alloc();
++    if (!dst) {
++        ret = AVERROR(ENOMEM);
++        goto done;
 +    }
++    ret = av_hwframe_get_buffer(ff_filter_link(out)->hw_frames_ctx, dst, 0);
++    if (ret < 0)
++        goto done;
++    ret = av_frame_copy_props(dst, src);
++    if (ret < 0)
++        goto done;
++
 +    ret = ASS_CU(cuCtxPushCurrent(g->hw->cuda_ctx));
 +    if (ret < 0)
 +        goto done;
-+    if (g->capacity < need) {
-+        size_t cap = FFALIGN(need, 1 << 20);
++    if (g->capacity < s->length) {
++        size_t cap = FFALIGN((size_t)s->length, 1 << 20);
 +        if (g->data) {
 +            ret = ASS_CU(cuMemFree(g->data));
 +            if (ret < 0)
@@ -304,34 +287,31 @@ index 0000000..6688c1a
 +            goto finish;
 +        g->capacity = cap;
 +    }
-+    for (int i = 0; i < s->pending; i++) {
-+        AssContext *w = i ? &s->extra[i - 1] : s;
-+        AVFrame *a = s->batch[i], *b = dst[i];
-+        void *params[] = { &a->data[0], &a->data[1], &a->linesize[0], &a->linesize[1],
-+                           &b->data[0], &b->data[1], &b->linesize[0], &b->linesize[1],
-+                           &a->width, &a->height, &g->data };
-+        ret = ASS_CU(cuMemcpyHtoDAsync(g->data, w->atlas, w->length, stream));
-+        if (ret < 0)
-+            break;
-+        ret = ASS_CU(cuLaunchKernel(g->kernel, AV_CEIL_RSHIFT(a->width, 5),
-+                                    AV_CEIL_RSHIFT(a->height, 4), 1,
++
++    ret = ASS_CU(cuMemcpyHtoDAsync(g->data, s->atlas, s->length, stream));
++    if (ret >= 0) {
++        void *params[] = {
++            &src->data[0], &src->data[1], &src->linesize[0], &src->linesize[1],
++            &dst->data[0], &dst->data[1], &dst->linesize[0], &dst->linesize[1],
++            &src->width, &src->height, &g->data
++        };
++        ret = ASS_CU(cuLaunchKernel(g->kernel, AV_CEIL_RSHIFT(src->width, 5),
++                                    AV_CEIL_RSHIFT(src->height, 4), 1,
 +                                    ASS_TILE_W/2, ASS_TILE_H/2, 1, 0, stream, params, NULL));
-+        if (ret < 0)
-+            break;
 +    }
 +finish:
-+    /* Keep all decoder references and host masks until the batch completes. */
++    /* The decoder surface and host masks must remain valid until completion. */
 +    sync = ASS_CU(cuStreamSynchronize(stream));
 +    pop  = ASS_CU(cuCtxPopCurrent(&dummy));
 +    if (ret >= 0)
 +        ret = sync < 0 ? sync : pop;
 +done:
-+    for (int i = 0; i < s->pending; i++) {
-+        if (ret >= 0)
-+            FFSWAP(AVFrame *, s->batch[i], dst[i]);
-+        av_frame_free(&dst[i]);
++    av_frame_free(&src);
++    if (ret < 0) {
++        av_frame_free(&dst);
++        return ret;
 +    }
-+    return ret;
++    return ff_filter_frame(out, dst);
 +}
 +
 +static const AVFilterPad ass_outputs[] = {
@@ -832,43 +812,36 @@ index 0000000..2ddf125
 +    except (OSError, ValueError, RuntimeError) as exc:
 +        sys.exit(f"make_ptx.py: {exc}")
 diff --git a/libavfilter/vf_subtitles.c b/libavfilter/vf_subtitles.c
-index f90ac40..2d93006 100644
+index f90ac40..6dc6fbc 100644
 --- a/libavfilter/vf_subtitles.c
 +++ b/libavfilter/vf_subtitles.c
-@@ -29,7 +29,10 @@
+@@ -29,7 +29,9 @@
 
  #include <ass/ass.h>
 
 +#include "config.h"
  #include "config_components.h"
 +#include "libavutil/avassert.h"
-+#define ASS_CUDA (CONFIG_CUDA && CONFIG_FFNVCODEC && CONFIG_ASS_FILTER && ARCH_X86_64)
  #if CONFIG_SUBTITLES_FILTER
  # include "libavcodec/avcodec.h"
  # include "libavcodec/codec_desc.h"
-@@ -46,6 +49,7 @@
+@@ -45,6 +47,7 @@
+ #include "formats.h"
  #include "video.h"
 
++#define ASS_CUDA (CONFIG_CUDA && CONFIG_FFNVCODEC && CONFIG_ASS_FILTER && ARCH_X86_64)
  #define FF_ASS_FEATURE_WRAP_UNICODE     (LIBASS_VERSION >= 0x01600010)
-+#define MAX_ASS_WORKERS 16
 
  typedef struct AssContext {
-     const AVClass *class;
-@@ -65,8 +69,30 @@ typedef struct AssContext {
+@@ -65,8 +68,24 @@ typedef struct AssContext {
      int shaping;
      FFDrawContext draw;
      int wrap_unicode;
-+    /* Only the ass filter uses multiple independent rendering contexts. */
-+    int workers;
-+    struct AssContext *extra;
-+    AVFrame *batch[MAX_ASS_WORKERS];
-+    int pending;
 +    int cuda;
 +#if ASS_CUDA
 +    struct AssCuda *gpu;
 +    uint8_t *atlas;
 +    unsigned allocated, length;
-+    int pack_result;
 +#endif
  } AssContext;
 
@@ -885,60 +858,18 @@ index f90ac40..2d93006 100644
  #define OFFSET(x) offsetof(AssContext, x)
  #define FLAGS AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM
 
-@@ -139,10 +165,8 @@ static void ass_log(int ass_level, const char *fmt, va_list args, void *ctx)
-     av_log(ctx, level, "\n");
- }
-
--static av_cold int init(AVFilterContext *ctx)
-+static av_cold int init(AVFilterContext *ctx, AssContext *ass)
+@@ -166,6 +185,10 @@ static av_cold void uninit(AVFilterContext *ctx)
  {
--    AssContext *ass = ctx->priv;
--
-     ass->library = ass_library_init();
-     if (!ass->library) {
-         av_log(ctx, AV_LOG_ERROR, "Could not initialize libass.\n");
-@@ -162,10 +186,11 @@ static av_cold int init(AVFilterContext *ctx)
-     return 0;
- }
+     AssContext *ass = ctx->priv;
 
--static av_cold void uninit(AVFilterContext *ctx)
-+static av_cold void free_instance(AssContext *ass)
- {
--    AssContext *ass = ctx->priv;
--
 +#if ASS_CUDA
++    cuda_release(ctx);
 +    av_freep(&ass->atlas);
 +#endif
      if (ass->track)
          ass_free_track(ass->track);
      if (ass->renderer)
-@@ -174,21 +199,47 @@ static av_cold void uninit(AVFilterContext *ctx)
-         ass_library_done(ass->library);
- }
-
-+static void discard_batch(AssContext *ass)
-+{
-+    while (ass->pending)
-+        av_frame_free(&ass->batch[--ass->pending]);
-+}
-+
-+static av_cold void uninit(AVFilterContext *ctx)
-+{
-+    AssContext *ass = ctx->priv;
-+
-+    discard_batch(ass);
-+#if ASS_CUDA
-+    cuda_release(ctx);
-+#endif
-+    if (ass->extra) {
-+        for (int i = 1; i < ass->workers; i++)
-+            free_instance(&ass->extra[i - 1]);
-+        av_freep(&ass->extra);
-+    }
-+    free_instance(ass);
-+}
-+
- static int query_formats(const AVFilterContext *ctx,
+@@ -178,6 +201,11 @@ static int query_formats(const AVFilterContext *ctx,
                           AVFilterFormatsConfig **cfg_in,
                           AVFilterFormatsConfig **cfg_out)
  {
@@ -950,12 +881,8 @@ index f90ac40..2d93006 100644
      return ff_set_common_formats2(ctx, cfg_in, cfg_out,
                                    ff_draw_supported_pixel_formats(0));
  }
-
--static int config_input(AVFilterLink *inlink)
-+static int config_instance(AVFilterLink *inlink, AssContext *ass)
- {
-     AVFilterContext *ctx = inlink->dst;
--    AssContext *ass = ctx->priv;
+@@ -188,7 +216,7 @@ static int config_input(AVFilterLink *inlink)
+     AssContext *ass = ctx->priv;
      int ret;
 
 -    ret = ff_draw_init2(&ass->draw, inlink->format,
@@ -963,7 +890,7 @@ index f90ac40..2d93006 100644
                          ass_get_color_space(ass->track->YCbCrMatrix, inlink->colorspace),
                          ass_get_color_range(ass->track->YCbCrMatrix, inlink->color_range),
                          inlink->alpha_mode, ass->alpha ? FF_DRAW_PROCESS_ALPHA : 0);
-@@ -211,11 +262,17 @@ static int config_input(AVFilterLink *inlink)
+@@ -211,12 +239,6 @@ static int config_input(AVFilterLink *inlink)
      return 0;
  }
 
@@ -972,265 +899,45 @@ index f90ac40..2d93006 100644
 -#define AG(c)  (((c)>>16)&0xFF)
 -#define AB(c)  (((c)>>8) &0xFF)
 -#define AA(c)  ((0xFF-(c)) &0xFF)
-+static int config_input(AVFilterLink *inlink)
-+{
-+    AssContext *ass = inlink->dst->priv;
-+
-+    for (int i = 1; i < ass->workers; i++) {
-+        int ret = config_instance(inlink, &ass->extra[i - 1]);
-+        if (ret < 0)
-+            return ret;
-+    }
-+    return config_instance(inlink, ass);
-+}
-
+-
  static void overlay_ass_image(AssContext *ass, AVFrame *picref,
                                const ASS_Image *image)
-@@ -232,22 +289,32 @@ static void overlay_ass_image(AssContext *ass, AVFrame *picref,
-     }
- }
-
--static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
-+static void render_frame(AVFilterLink *inlink, AssContext *ass, AVFrame *picref)
  {
-     AVFilterContext *ctx = inlink->dst;
--    AVFilterLink *outlink = ctx->outputs[0];
--    AssContext *ass = ctx->priv;
-     int detect_change = 0;
-     double time_ms = picref->pts * av_q2d(inlink->time_base) * 1000;
-     ASS_Image *image = ass_render_frame(ass->renderer, ass->track,
--                                        time_ms, &detect_change);
-+                                        time_ms, av_log_get_level() >= AV_LOG_DEBUG ? &detect_change : NULL);
-
+@@ -245,6 +267,10 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
      if (detect_change)
          av_log(ctx, AV_LOG_DEBUG, "Change happened at time ms:%f\n", time_ms);
 
 +#if ASS_CUDA
-+    if (ass->cuda) {
-+        ass->pack_result = pack_ass(ass, picref, image);
-+        return;
-+    }
++    if (ass->cuda)
++        return composite_cuda(ctx, picref, image);
 +#endif
      overlay_ass_image(ass, picref, image);
-+}
 
--    return ff_filter_frame(outlink, picref);
-+static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
-+{
-+    AVFilterContext *ctx = inlink->dst;
-+
-+    render_frame(inlink, ctx->priv, picref);
-+    return ff_filter_frame(ctx->outputs[0], picref);
- }
-
- static const AVFilterPad ass_inputs[] = {
-@@ -265,16 +332,20 @@ static const AVFilterPad ass_inputs[] = {
+     return ff_filter_frame(outlink, picref);
+@@ -265,6 +291,9 @@ static const AVFilterPad ass_inputs[] = {
  static const AVOption ass_options[] = {
      COMMON_OPTIONS
      SHAPING_OPTIONS
-+    {"workers", "independent libass frame renderers", OFFSET(workers), AV_OPT_TYPE_INT, {.i64 = 1}, 1, MAX_ASS_WORKERS, FLAGS},
 +#if ASS_CUDA
 +    {"cuda", "composite directly on CUDA NV12 frames", OFFSET(cuda), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
 +#endif
      {"script", "set the ASS script to render instead of reading a file", OFFSET(script), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, FLAGS | AV_OPT_FLAG_RUNTIME_PARAM },
      {NULL},
  };
-
- AVFILTER_DEFINE_CLASS(ass);
-
--static int read_track(AVFilterContext *ctx)
-+static int read_track(AVFilterContext *ctx, AssContext *ass)
- {
--    AssContext *ass = ctx->priv;
--    ASS_Track *track = ass->script ? ass_read_memory(ass->library, ass->script, strlen(ass->script), NULL)
-+    const AssContext *options = ctx->priv;
-+    ASS_Track *track = options->script ? ass_read_memory(ass->library, options->script, strlen(options->script), NULL)
-                                    : ass_read_file(ass->library, ass->filename, NULL);
-
-     if (!track) {
-@@ -288,6 +359,19 @@ static int read_track(AVFilterContext *ctx)
-     return 0;
- }
-
-+static av_cold int init_instance(AVFilterContext *ctx, AssContext *ass)
-+{
-+    int ret = init(ctx, ass);
-+
-+    if (ret < 0)
-+        return ret;
-+
-+    /* Initialize fonts */
-+    ass_set_fonts(ass->renderer, NULL, NULL, 1, NULL, 1);
-+
-+    return read_track(ctx, ass);
-+}
-+
- static av_cold int init_ass(AVFilterContext *ctx)
- {
-     AssContext *ass = ctx->priv;
-@@ -297,23 +381,151 @@ static av_cold int init_ass(AVFilterContext *ctx)
-         av_log(ctx, AV_LOG_ERROR, "Exactly one of filename and script must be set\n");
-         return AVERROR(EINVAL);
-     }
--    ret = init(ctx);
-+    ret = init_instance(ctx, ass);
+@@ -301,6 +330,11 @@ static av_cold int init_ass(AVFilterContext *ctx)
      if (ret < 0)
          return ret;
-+    if (!(ctx->thread_type & AVFILTER_THREAD_SLICE))
-+        ass->workers = 1;
-+    else
-+        ass->workers = FFMIN(ass->workers, FFMAX(1, ff_filter_get_nb_threads(ctx)));
-+    if (ass->workers == 1)
-+        return 0;
-+
-+    ass->extra = av_calloc(ass->workers - 1, sizeof(*ass->extra));
-+    if (!ass->extra)
-+        return AVERROR(ENOMEM);
-+    /* The primary context owns all option strings. An ASS_Track contains
-+     * mutable per-event state, so it must not be shared across jobs. */
-+    for (int i = 1; i < ass->workers; i++) {
-+        AssContext *w = &ass->extra[i - 1];
-+        w->filename   = ass->filename;
-+        w->fontsdir   = ass->fontsdir;
-+        w->original_w = ass->original_w;
-+        w->original_h = ass->original_h;
-+        w->shaping    = ass->shaping;
-+        w->alpha      = ass->alpha;
-+        w->cuda       = ass->cuda;
-+        ret = init_instance(ctx, w);
-+        if (ret < 0)
-+            return ret;
-+    }
-+    av_log(ctx, AV_LOG_INFO, "Parallel ASS: %d frame workers\n", ass->workers);
-+    return 0;
-+}
 
--    /* Initialize fonts */
--    ass_set_fonts(ass->renderer, NULL, NULL, 1, NULL, 1);
-+static int render_job(AVFilterContext *ctx, void *arg, int job, int jobs)
-+{
-+    AssContext *ass = ctx->priv;
-+    AssContext *w = job ? &ass->extra[job - 1] : ass;
-
--    return read_track(ctx);
-+    render_frame(ctx->inputs[0], w, ass->batch[job]);
-+    return 0;
-+}
-+
-+static int flush_batch(AVFilterContext *ctx)
-+{
-+    AssContext *ass = ctx->priv;
-+    AVFilterLink *out = ctx->outputs[0];
-+    int ret;
-+
-+    if (ass->pending) {
-+        if (ass->pending == 1) {
-+            render_job(ctx, NULL, 0, 1);
-+        } else {
-+            ret = ff_filter_execute(ctx, render_job, NULL, NULL, ass->pending);
-+            if (ret < 0)
-+                goto fail;
-+        }
 +#if ASS_CUDA
-+        if (ass->cuda) {
-+            ret = cuda_batch(ctx);
-+            if (ret < 0)
-+                goto fail;
-+        }
++    /* The CUDA kernel reads the decoder surface and writes a new frame. */
++    if (ass->cuda)
++        ctx->input_pads[0].flags &= ~AVFILTERPAD_FLAG_NEEDS_WRITABLE;
 +#endif
-+        /* Only this thread owns the filter links. Do not rescale PTS. */
-+        for (int i = 0; i < ass->pending; i++) {
-+            AVFrame *frame = ass->batch[i];
-+            ass->batch[i] = NULL;
-+            ret = ff_filter_frame(out, frame);
-+            if (ret < 0)
-+                goto fail;
-+        }
-+        ass->pending = 0;
-+    }
-+    return 0;
-+
-+fail:
-+    discard_batch(ass);
-+    return ret;
-+}
-+
-+static int activate_ass(AVFilterContext *ctx)
-+{
-+    AssContext *ass = ctx->priv;
-+    AVFilterLink *in = ctx->inputs[0], *out = ctx->outputs[0];
-+    int ret, status = 0;
-+    int64_t end_pts = AV_NOPTS_VALUE;
-+
-+    ret = ff_outlink_get_status(out);
-+    if (ret) {
-+        discard_batch(ass);
-+        ff_inlink_set_status(in, ret);
-+        return 0;
-+    }
-+
-+    while (ass->pending < ass->workers) {
-+        AVFrame *frame;
-+        ret = ff_inlink_consume_frame(in, &frame);
-+        if (ret < 0)
-+            goto fail;
-+        if (!ret) {
-+            if (ff_inlink_acknowledge_status(in, &status, &end_pts))
-+                break; /* Render a partial batch before propagating EOF. */
-+            FF_FILTER_FORWARD_WANTED(out, in);
-+            return FFERROR_NOT_READY;
-+        }
-+        ass->batch[ass->pending++] = frame;
-+        if (ass->cuda)
-+            continue;
-+        /* With activate(), the filter must implement NEEDS_WRITABLE. */
-+        ret = ff_inlink_make_frame_writable(in, &ass->batch[ass->pending - 1]);
-+        if (ret < 0)
-+            goto fail;
-+    }
-+
-+    ret = flush_batch(ctx);
-+    if (ret < 0)
-+        return ret;
-+    if (status)
-+        ff_outlink_set_status(out, status, end_pts);
-+    else
-+        ff_filter_set_ready(ctx, 100);
-+    return 0;
-+
-+fail:
-+    discard_batch(ass);
-+    return ret;
- }
+     /* Initialize fonts */
+     ass_set_fonts(ass->renderer, NULL, NULL, 1, NULL, 1);
 
- static int process_command(AVFilterContext *ctx, const char *cmd, const char *arg,
-                            char *res, int res_len, int flags)
- {
-+    AssContext *ass = ctx->priv;
-     int ret = ff_filter_process_command(ctx, cmd, arg, res, res_len, flags);
-
--    if (ret < 0 || (ret = read_track(ctx)) < 0)
-+    if (ret < 0)
-+        return ret;
-+    /* A command can run during ff_inlink_consume_frame. Finish earlier
-+     * frames with the previous script before updating all renderers. */
-+    ret = flush_batch(ctx);
-+    if (ret < 0)
-         return ret;
-+    for (int i = 0; i < ass->workers; i++) {
-+        ret = read_track(ctx, i ? &ass->extra[i - 1] : ass);
-+        if (ret < 0)
-+            return ret;
-+    }
-     return config_input(ctx->inputs[0]);
- }
-
-@@ -323,9 +535,16 @@ const FFFilter ff_vf_ass = {
-     .p.priv_class  = &ass_class,
-     .priv_size     = sizeof(AssContext),
+@@ -325,7 +359,12 @@ const FFFilter ff_vf_ass = {
      .init          = init_ass,
-+    .activate      = activate_ass,
-+    .p.flags       = AVFILTER_FLAG_SLICE_THREADS,
      .uninit        = uninit,
      FILTER_INPUTS(ass_inputs),
 +#if ASS_CUDA
@@ -1242,12 +949,3 @@ index f90ac40..2d93006 100644
      FILTER_QUERY_FUNC2(query_formats),
      .process_command = process_command,
  };
-@@ -397,7 +616,7 @@ static av_cold int init_subtitles(AVFilterContext *ctx)
-     }
-
-     /* Init libass */
--    ret = init(ctx);
-+    ret = init(ctx, ass);
-     if (ret < 0)
-         return ret;
-     ass->track = ass_new_track(ass->library);

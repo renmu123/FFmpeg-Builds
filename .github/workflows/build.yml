@@ -38,7 +38,7 @@ jobs:
             artifacts/checksums.sha256
 
   test:
-    name: Check emoji color, ASS workers and timestamps
+    name: Check emoji color, CPU blending and timestamps
     runs-on: windows-latest
     needs: build
     steps:
@@ -74,5 +74,5 @@ jobs:
           sha256sum --check checksums.sha256
           gh release create "danmaku-9.1-${GITHUB_RUN_ID}" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "FFmpeg 9.1 Danmaku · Windows x64 #${GITHUB_RUN_NUMBER}" \
-            --notes "Windows x64 GPL · ASS workers, AVX2, CUDA NV12 and COLR v0 emoji." \
+            --notes "Windows x64 GPL · AVX2, CUDA NV12 and COLR v0 emoji." \
             *.zip checksums.sha256
